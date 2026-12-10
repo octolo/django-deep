@@ -5,6 +5,21 @@ from django.db.models import Q, QuerySet
 
 from django_deep.filters.allowlist import FilterAllowlist
 
+_PRESERVED_FILTER_OPTIONS = (
+    "field",
+    "mask",
+    "secure_date",
+    "secure_time",
+    "secure_datetime",
+    "choices",
+    "association",
+    "converter",
+    "inclusive",
+    "fields",
+    "lookup",
+    "term_operator",
+)
+
 
 class DeepFilterManager:
     """
@@ -40,27 +55,38 @@ class DeepFilterManager:
         """
         Activate a filter based on URL parameter.
 
-        Filter is activated if parameter exists and is not None.
-        If `-=` operator is found in value, marks filter as negated.
+        A missing key or an empty string does not apply the filter. ``False``
+        and ``0`` do. ``None`` means SQL NULL and uses ``isnull`` when that
+        lookup is allowed. A ``-=`` prefix negates the value.
         """
         param_name = filter_instance.field
-        filter_value = params.get(param_name)
+        if param_name not in params:
+            return None
+        filter_value = params[param_name]
 
         negate = False
         if isinstance(filter_value, str) and filter_value.startswith("-="):
             negate = True
             filter_value = filter_value[2:]
 
-        if filter_value:
-            activated_filter = filter_instance.__class__(
-                field=filter_instance.field, value=filter_value
-            )
+        if filter_value == "":
+            return None
+        if filter_value is None:
+            if self.allowlist is not None:
+                self.allowlist.require_filter(filter_instance.field, "isnull")
+            null_filter = Q(**{f"{filter_instance.field}__isnull": True})
+            return ~null_filter if negate else null_filter
 
-            if negate:
-                activated_filter = self.apply_negation(activated_filter)
+        extra = {"value": filter_value}
+        for key in _PRESERVED_FILTER_OPTIONS:
+            if key in vars(filter_instance):
+                extra[key] = getattr(filter_instance, key)
+        activated_filter = filter_instance.__class__(**extra)
 
-            return activated_filter
-        return None
+        if negate:
+            activated_filter = self.apply_negation(activated_filter)
+
+        return activated_filter
 
     def apply_negation(self, filter_instance: Any) -> Q:
         """
@@ -73,7 +99,7 @@ class DeepFilterManager:
     def check_mandatory_filters(self, params: dict) -> bool:
         """Check if all mandatory filters are present in request."""
         for mandatory_filter in self.mandatory_filters:
-            if not params.get(mandatory_filter):
+            if mandatory_filter not in params or params[mandatory_filter] == "":
                 raise PermissionDenied(
                     f"Mandatory filter '{mandatory_filter}' is missing."
                 )

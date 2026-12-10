@@ -1,8 +1,12 @@
 from .concatvalues import ConcatValuesSubquery, split_concat
-from .count_sum import CountSubquery, SumSubquery
+from .count_sum import AvgSubquery, CountSubquery, MaxSubquery, MinSubquery, SumSubquery
 from .jsonagg import JsonAggSubquery
 from .methodfrom import MethodFromSubquery
-from .extractvalues import ExtractMultipleValuesSubquery, ExtractValueSubquery
+from .extractvalues import (
+    ExtractJsonSubquery,
+    ExtractMultipleValuesSubquery,
+    ExtractValueSubquery,
+)
 from .jsonextract import JsonExtract, JsonExtractDate, age_expr_from_date_expr
 
 __all__ = [
@@ -10,6 +14,10 @@ __all__ = [
     "split_concat",
     "CountSubquery",
     "SumSubquery",
+    "MinSubquery",
+    "MaxSubquery",
+    "AvgSubquery",
+    "ExtractJsonSubquery",
     "JsonAggSubquery",
     "MethodFromSubquery",
     "ExtractMultipleValuesSubquery",

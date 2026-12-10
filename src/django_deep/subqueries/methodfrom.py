@@ -43,8 +43,9 @@ class MethodFromSubquery(Subquery):
     aggregated value is null. ``MIN``, ``MAX``, and ``AVG`` keep SQL null.
     A null array, an empty array, and an empty queryset all return ``[]``.
     ``mode="concat"`` joins ``value(::)total`` with ``:)(:``. A null element
-    becomes an empty string. No groups returns ``NULL``. Other vendors stay
-    experimental.
+    becomes an empty string. No groups returns ``NULL`` on SQLite. Oracle
+    reads that empty text result back as ``""``. Oracle expands the array
+    with ``JSON_TABLE``. Other vendors stay experimental.
     """
 
     template_json = json_template
@@ -158,6 +159,8 @@ class MethodFromSubquery(Subquery):
         self.vendor = connection_vendor(connection)
         if self.vendor == "sqlite":
             return self._as_sqlite(compiler, connection)
+        if self.vendor == "oracle":
+            return self._as_oracle(compiler, connection)
         quote = connection.ops.quote_name
         template_key = f"{self.vendor}_method"
         if template_key not in self.templates:
@@ -237,4 +240,56 @@ class MethodFromSubquery(Subquery):
                 + ")), json_array())"
             )
         sql = f"(SELECT {payload} FROM ({grouped}) AS grouped ORDER BY valagg)"
+        return sql, inner_params
+
+    def _as_oracle(self, compiler: Any, connection: Any) -> tuple:
+        """Expand a JSON array with ``JSON_TABLE`` and aggregate each element."""
+        inner_sql, inner_params = self.query.as_sql(compiler, connection)
+        array_column = quote_selected_column(connection, self.query, self.agg_field)
+        value_column = quote_selected_column(
+            connection, self.query, self.extra["method_field"]
+        )
+        method = self.extra["method"].upper()
+        aggregate = f"{method}(s1.{value_column})"
+        if method in {"COUNT", "SUM"}:
+            aggregate = f"COALESCE({aggregate}, 0)"
+        group_columns = []
+        for name in [*self._add_fields, *self._group_by]:
+            quoted = quote_selected_column(connection, self.query, name)
+            if quoted not in group_columns:
+                group_columns.append(quoted)
+        selected_extra = ", ".join(f"s1.{column}" for column in group_columns)
+        if selected_extra:
+            selected_extra = f"{selected_extra}, "
+        group_by = ", ".join([*group_columns, "jt.element_value"])
+        grouped = (
+            f"SELECT {selected_extra}jt.element_value AS valagg, "
+            f"{aggregate} AS total "
+            f"FROM ({inner_sql}) s1, "
+            f"JSON_TABLE(s1.{array_column}, '$[*]' COLUMNS ("
+            "element_value NVARCHAR2(2000) PATH '$' NULL ON ERROR)) jt "
+            f"GROUP BY {group_by}"
+        )
+        if self._agg_mode == "_concat":
+            payload = (
+                "LISTAGG(COALESCE(TO_NCHAR(valagg), N'') || N'(::)' || "
+                "TO_NCHAR(total), N':)(:') "
+                "WITHIN GROUP (ORDER BY valagg NULLS FIRST)"
+            )
+        else:
+            extra_pairs = ", ".join(
+                f"'{name}' VALUE {quote_selected_column(connection, self.query, name)}"
+                for name in self._add_fields
+            )
+            if extra_pairs:
+                extra_pairs = f"{extra_pairs}, "
+            payload = (
+                "COALESCE(JSON_ARRAYAGG(JSON_OBJECT("
+                + extra_pairs
+                + "'value' VALUE valagg, 'total' VALUE total "
+                "NULL ON NULL RETURNING CLOB) "
+                "ORDER BY valagg NULLS FIRST RETURNING CLOB), "
+                "JSON_ARRAY(RETURNING CLOB))"
+            )
+        sql = f"(SELECT {payload} FROM ({grouped}) grouped)"
         return sql, inner_params

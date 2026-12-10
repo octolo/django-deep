@@ -313,8 +313,8 @@ def test_concat_and_multi_extract_select_vendor_sql_at_compile_time():
     assert "GROUP_CONCAT" in mysql_sql
 
     with vendor(connections["default"], "oracle"):
-        with pytest.raises(NotImplementedError, match="template"):
-            compiled_sql(concat)
+        oracle_sql, _ = compiled_sql(concat)
+    assert "LISTAGG" in oracle_sql
 
     multiple = ExtractMultipleValuesSubquery(emails, fields=["email", "id"])
     sqlite_sql, _ = compiled_sql(multiple)

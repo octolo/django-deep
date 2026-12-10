@@ -11,3 +11,6 @@
 - **release-0.1.2.md** – Supported set, public API, upgrade notes, and limitations for 0.1.2
 - **plan-01-reusable-django-services.md** – Numbered plan for preparing
   reusable, database-aware Django services for downstream applications
+- **oracle.md** – Disposable Oracle container and the representative contract
+- **plan-02-oracle-container-tests.md** – Numbered plan for testing Oracle
+  Database Free in temporary local and CI containers

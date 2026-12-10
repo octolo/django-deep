@@ -12,6 +12,9 @@ from .filters import (
     DeepFloatFilter,
     DeepListFilter,
     DeepChoiceFilter,
+    DeepMultipleChoiceFilter,
+    DeepRangeFilter,
+    DeepSearchFilter,
     secure_datetime,
     secure_time,
 )
@@ -27,6 +30,9 @@ deep_filters_association = {
     "datetime": DeepDateTimeFilter,
     "list": DeepListFilter,
     "choice": DeepChoiceFilter,
+    "multiple_choice": DeepMultipleChoiceFilter,
+    "range": DeepRangeFilter,
+    "search": DeepSearchFilter,
 }
 
 __all__ = [
@@ -43,6 +49,9 @@ __all__ = [
     "DeepFloatFilter",
     "DeepListFilter",
     "DeepChoiceFilter",
+    "DeepMultipleChoiceFilter",
+    "DeepRangeFilter",
+    "DeepSearchFilter",
     "secure_datetime",
     "secure_time",
     "deep_filters_association",

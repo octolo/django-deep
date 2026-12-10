@@ -4,16 +4,21 @@ from decimal import Decimal
 
 import pytest
 from django.core.exceptions import FieldError
-from django.db.models import CharField, OuterRef
+from django.db.models import CharField, DecimalField, OuterRef, Value
 
 from django_deep import DeepManager
+from django_deep.vendor import first_row_clause
 from django_deep.subqueries import (
+    AvgSubquery,
     ConcatValuesSubquery,
     CountSubquery,
+    ExtractJsonSubquery,
     ExtractMultipleValuesSubquery,
     ExtractValueSubquery,
     JsonAggSubquery,
+    MaxSubquery,
     MethodFromSubquery,
+    MinSubquery,
     SumSubquery,
     split_concat,
 )
@@ -59,6 +64,77 @@ def test_sum_preserves_decimal_float_and_integer_results():
     assert annotated["empty"].amount_sum == Decimal("0")
     assert annotated["empty"].score_sum == pytest.approx(0.0)
     assert annotated["empty"].id_sum == Email.objects.get(user=empty).id
+
+
+@pytest.mark.django_db
+def test_sum_of_a_decimal_annotation_keeps_the_fraction():
+    ada = User.objects.create(username="ada")
+    Email.objects.create(user=ada, email="a@example.com")
+    Email.objects.create(user=ada, email="b@example.com")
+    portion = Value(
+        Decimal("1.25"),
+        output_field=DecimalField(max_digits=10, decimal_places=2),
+    )
+    total = User.objects.annotate(
+        portion_sum=SumSubquery(
+            Email.objects.filter(user_id=OuterRef("pk")).annotate(portion=portion),
+            sum_field="portion",
+        )
+    ).get(pk=ada.pk)
+    assert total.portion_sum == Decimal("2.50")
+    assert isinstance(total.portion_sum, Decimal)
+
+
+@pytest.mark.django_db
+def test_min_max_avg_and_distinct_follow_the_source_type():
+    ada = User.objects.create(username="ada")
+    empty = User.objects.create(username="empty")
+    Email.objects.create(user=ada, email="a@example.com", amount=Decimal("10.50"))
+    Email.objects.create(user=ada, email="b@example.com", amount=Decimal("1.50"))
+    Email.objects.create(user=ada, email="c@example.com", amount=Decimal("10.50"))
+    stats = User.objects.annotate(
+        low=MinSubquery(Email.objects.filter(user_id=OuterRef("pk")), field="amount"),
+        high=MaxSubquery(Email.objects.filter(user_id=OuterRef("pk")), field="amount"),
+        mean=AvgSubquery(Email.objects.filter(user_id=OuterRef("pk")), field="amount"),
+        distinct_sum=SumSubquery(
+            Email.objects.filter(user_id=OuterRef("pk")),
+            sum_field="amount",
+            distinct=True,
+        ),
+        distinct_count=CountSubquery(
+            Email.objects.filter(user_id=OuterRef("pk")),
+            count_field="amount",
+            distinct=True,
+        ),
+        filled=MinSubquery(
+            Email.objects.filter(user_id=OuterRef("pk")),
+            field="amount",
+            default=Decimal("0"),
+        ),
+    )
+    ada_row = stats.get(pk=ada.pk)
+    empty_row = stats.get(pk=empty.pk)
+    assert ada_row.low == Decimal("1.50")
+    assert ada_row.high == Decimal("10.50")
+    assert ada_row.mean == Decimal("7.50")
+    assert isinstance(ada_row.mean, Decimal)
+    assert ada_row.distinct_sum == Decimal("12.00")
+    assert ada_row.distinct_count == 2
+    assert empty_row.low is None
+    assert empty_row.filled == Decimal("0")
+
+
+@pytest.mark.django_db
+def test_extract_json_returns_an_object_for_the_first_row():
+    user = User.objects.create(username="ada")
+    Email.objects.create(user=user, email="ada@example.com")
+    row = User.objects.annotate(
+        first=ExtractJsonSubquery(
+            Email.objects.filter(user_id=OuterRef("pk")).order_by("email"),
+            fields=["email"],
+        )
+    ).get(pk=user.pk)
+    assert row.first == {"email": "ada@example.com"}
 
 
 @pytest.mark.django_db
@@ -242,3 +318,27 @@ def test_extract_factories_match_the_expression_classes():
     assert isinstance(via_manager, ExtractValueSubquery)
     assert isinstance(multiple, ExtractMultipleValuesSubquery)
     assert direct.column_name == via_manager.column_name == "email"
+
+
+def test_first_row_clause_is_fetch_on_oracle_and_limit_elsewhere():
+    class _Connection:
+        def __init__(self, vendor):
+            self.vendor = vendor
+
+    assert first_row_clause(_Connection("oracle")) == "FETCH FIRST 1 ROW ONLY"
+    assert first_row_clause(_Connection("sqlite")) == "LIMIT 1"
+
+
+@pytest.mark.django_db
+def test_sqlite_extract_sql_still_uses_limit():
+    sql = str(
+        User.objects.annotate(
+            first_email=ExtractValueSubquery(
+                Email.objects.filter(user_id=OuterRef("pk")),
+                field="email",
+                output_field=CharField(),
+            )
+        ).query
+    )
+    assert "LIMIT 1" in sql
+    assert "FETCH FIRST" not in sql

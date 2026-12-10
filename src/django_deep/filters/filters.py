@@ -1,7 +1,7 @@
 import decimal
 import logging
 from datetime import date, datetime
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
@@ -224,22 +224,68 @@ class DeepDateTimeFilter(DeepBaseFilter):
         )
 
 
+def _as_items(value: Any) -> list[Any]:
+    """Split a request value into a list. A string splits on commas."""
+    if isinstance(value, str):
+        return value.split(",")
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if value is None:
+        return []
+    return [value]
+
+
+def _selected_items(filter_obj: DeepBaseFilter) -> list[Any]:
+    """Return the accepted list values for a list or multiple-choice filter.
+
+    ``choices`` keeps request tokens. ``association`` then maps those tokens
+    to stored values. ``converter`` parses each remaining item.
+    """
+    items = _as_items(filter_obj.value)
+    choices = getattr(filter_obj, "choices", None)
+    if choices:
+        allowed = set(choices)
+        items = [item for item in items if item in allowed]
+    association = getattr(filter_obj, "association", None)
+    if association:
+        items = [association.get(item, item) for item in items]
+    converter = getattr(filter_obj, "converter", None)
+    if converter is not None:
+        items = [
+            _convert(converter, item, filter_obj.field, "list item") for item in items
+        ]
+    return items
+
+
 class DeepListFilter(DeepBaseFilter):
-    """Filter for list equality."""
+    """Filter for list membership.
+
+    ``choices`` restricts the request tokens. ``converter`` parses each
+    accepted token, for example ``int`` or ``uuid.UUID``. The lookup is
+    ``in``.
+    """
 
     mask: str = "in"
-    choices: tuple = ()
+    choices: Sequence[Any] = ()
+    converter: Optional[Callable[[Any], Any]] = None
 
     def usable(self) -> bool:
-        """Check if value is in choices."""
-        return (self.get_value() in self.choices) if self.choices else True
+        """Return whether at least one accepted value remains."""
+        return bool(self.get_value())
 
-    def get_value(self) -> Any:
-        """Get list value, filtered by choices if applicable."""
-        value = super().get_value()
-        if isinstance(value, str):
-            value = value.split(",")
-        return [v for v in value if v in self.choices] if self.choices else value
+    def get_value(self) -> list[Any]:
+        """Return the accepted values.
+
+        A request that contains tokens, none of which are in ``choices``,
+        raises ``ValidationError`` instead of building an empty ``Q()``.
+        """
+        selected = _selected_items(self)
+        if selected or not getattr(self, "choices", None):
+            return selected
+        supplied = [item for item in _as_items(self.value) if item != ""]
+        if supplied:
+            raise ValidationError(f"Invalid choices for '{self.field}'.")
+        return selected
 
 
 class DeepChoiceFilter(DeepBaseFilter):
@@ -258,24 +304,98 @@ class DeepChoiceFilter(DeepBaseFilter):
         return self.association.get(value, value)
 
 
-class DeepMultipleChoiceFilter(DeepBaseFilter):
-    """Filter for multiple choice equality."""
+class DeepMultipleChoiceFilter(DeepListFilter):
+    """Filter several allowed choices with the ``in`` lookup.
 
-    mask: str = "in"
-    choices: list = []
+    A list is valid when its tokens are in ``choices``. Tokens outside
+    ``choices`` are dropped. When every supplied token is outside ``choices``,
+    the filter raises ``ValidationError`` instead of matching every row.
+    ``association`` maps an accepted token to the stored value.
+    """
+
+    choices: Sequence[Any] = ()
     association: dict = {}
 
-    def usable(self) -> bool:
-        """Check if value is in choices."""
-        return (self.get_value() in self.choices) if self.choices else True
 
-    def get_value(self) -> Any:
-        """Get list value, mapped through association if applicable."""
+class DeepRangeFilter(DeepBaseFilter):
+    """Filter an inclusive or exclusive numeric or date range.
+
+    The value is ``low,high``. An empty side leaves that bound open.
+    ``inclusive`` is ``(lower, upper)`` and selects ``gte``/``gt`` and
+    ``lte``/``lt``. ``converter`` parses each bound, for example ``int`` or
+    ``datetime.date.fromisoformat``.
+    """
+
+    inclusive: tuple[bool, bool] = (True, True)
+    converter: Optional[Callable[[Any], Any]] = None
+
+    def get_bounds(self) -> tuple[Any, Any]:
+        """Return the converted lower and upper bounds. Empty sides are None."""
         value = super().get_value()
         if isinstance(value, str):
-            value = value.split(",")
-        return (
-            [self.association.get(v, v) for v in value if v in self.association]
-            if self.association
-            else value
-        )
+            lower, _, upper = value.partition(",")
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            lower, upper = value
+        else:
+            raise ValidationError(f"Invalid range for '{self.field}'.")
+        return self._convert_bound(lower), self._convert_bound(upper)
+
+    def _convert_bound(self, raw: Any) -> Any:
+        if raw is None or raw == "":
+            return None
+        if self.converter is None:
+            return raw
+        return _convert(self.converter, raw, self.field, "range")
+
+    def usable(self) -> bool:
+        """Return whether at least one bound is set."""
+        lower, upper = self.get_bounds()
+        return lower is not None or upper is not None
+
+    def filter(self) -> Q:
+        """Apply the bounds with the configured lookups."""
+        if not self.usable():
+            return Q()
+        lower, upper = self.get_bounds()
+        lower_lookup = "gte" if self.inclusive[0] else "gt"
+        upper_lookup = "lte" if self.inclusive[1] else "lt"
+        result = Q()
+        if lower is not None:
+            result &= Q(**{f"{self.field}__{lower_lookup}": lower})
+        if upper is not None:
+            result &= Q(**{f"{self.field}__{upper_lookup}": upper})
+        return result
+
+
+class DeepSearchFilter(DeepBaseFilter):
+    """Match whitespace-separated terms across several fields.
+
+    Each term must match one of ``fields`` with ``lookup`` (default
+    ``icontains``). ``term_operator`` is ``and`` or ``or`` and is the only
+    combination applied between terms. It is explicit because callers do not
+    share one search semantics.
+    """
+
+    fields: tuple[str, ...] = ()
+    lookup: str = "icontains"
+    term_operator: str = "and"
+
+    def filter(self) -> Q:
+        """Build the term combination. An empty query matches nothing extra."""
+        text = super().get_value()
+        if not isinstance(text, str) or not text.strip() or not self.fields:
+            return Q()
+        if self.term_operator not in {"and", "or"}:
+            raise ValidationError(
+                f"Invalid term_operator '{self.term_operator}' for '{self.field}'."
+            )
+        groups = []
+        for term in text.split():
+            group = Q()
+            for field in self.fields:
+                group |= Q(**{f"{field}__{self.lookup}": term})
+            groups.append(group)
+        result = groups[0]
+        for group in groups[1:]:
+            result = result | group if self.term_operator == "or" else result & group
+        return result

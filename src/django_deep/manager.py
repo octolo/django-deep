@@ -5,11 +5,15 @@ from django.db.models import Field, Manager, QuerySet
 from .functions import JsonExtract
 from .subqueries import (
     ConcatValuesSubquery,
+    AvgSubquery,
     CountSubquery,
+    ExtractJsonSubquery,
     ExtractMultipleValuesSubquery,
     ExtractValueSubquery,
     JsonAggSubquery,
+    MaxSubquery,
     MethodFromSubquery,
+    MinSubquery,
     SumSubquery,
 )
 
@@ -83,6 +87,18 @@ class DeepManager(Manager):
             queryset, CountSubquery, count_field=count_field, **extra
         )
 
+    def get_min_sub_query(self, queryset: QuerySet, field: str, **extra: Any) -> Any:
+        """Create MinSubquery."""
+        return self.get_subquery(queryset, MinSubquery, field=field, **extra)
+
+    def get_max_sub_query(self, queryset: QuerySet, field: str, **extra: Any) -> Any:
+        """Create MaxSubquery."""
+        return self.get_subquery(queryset, MaxSubquery, field=field, **extra)
+
+    def get_avg_sub_query(self, queryset: QuerySet, field: str, **extra: Any) -> Any:
+        """Create AvgSubquery."""
+        return self.get_subquery(queryset, AvgSubquery, field=field, **extra)
+
     def get_concat_values_sub_query(
         self, queryset: QuerySet, fields: list, **extra: Any
     ) -> Any:
@@ -117,3 +133,9 @@ class DeepManager(Manager):
         return self.get_subquery(
             queryset, ExtractMultipleValuesSubquery, fields=fields, **extra
         )
+
+    def get_extract_json_sub_query(
+        self, queryset: QuerySet, fields: list, **extra: Any
+    ) -> Any:
+        """Create ExtractJsonSubquery for the first row."""
+        return self.get_subquery(queryset, ExtractJsonSubquery, fields=fields, **extra)

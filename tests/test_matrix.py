@@ -1,7 +1,9 @@
 """Value contract for every database advertised by the test settings.
 
 The settings advertise SQLite twice: ``default`` and ``other``. PostgreSQL,
-MySQL, and Oracle are not part of this matrix.
+MySQL, and Oracle are not part of this matrix. The Oracle contract lives in
+``tests/test_oracle_contract.py`` and is collected only when
+``DJANGO_DEEP_DATABASE=oracle``.
 """
 
 from decimal import Decimal

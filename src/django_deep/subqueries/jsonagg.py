@@ -9,10 +9,10 @@ from django_deep.vendor import connection_vendor
 class JsonAggSubquery(Subquery):
     """Aggregate subquery rows as a JSON array of objects.
 
-    On SQLite each object uses the selected column names as keys. An empty
-    queryset returns an empty array. Element order follows the queryset when
-    that queryset is sliced, which keeps the ``ORDER BY`` in the inner SQL.
-    Templates for vendors other than SQLite are experimental.
+    On SQLite and Oracle each object uses the selected column names as keys.
+    An empty queryset returns an empty array. Element order follows the
+    queryset ``order_by`` when Oracle builds ``JSON_ARRAYAGG``, and a sliced
+    queryset on SQLite. PostgreSQL and MySQL templates are experimental.
     """
 
     template: ClassVar[str] = (
@@ -22,7 +22,6 @@ class JsonAggSubquery(Subquery):
         "postgresql": "json_agg(subquery)",
         "mysql": "JSON_ARRAYAGG(subquery)",
         "sqlite": "json_group_array(subquery)",
-        "oracle": "JSON_ARRAYAGG(subquery)",
     }
 
     def __init__(self, queryset: QuerySet, **extra: Any) -> None:
@@ -49,6 +48,8 @@ class JsonAggSubquery(Subquery):
         vendor_method: str | None
         if vendor == "sqlite":
             vendor_method = _sqlite_json_array(self.query, connection)
+        elif vendor == "oracle":
+            vendor_method = _oracle_json_array(self.query, connection)
         else:
             vendor_method = self.templates.get(vendor)
         if not vendor_method:
@@ -72,3 +73,32 @@ def _sqlite_json_array(query, connection) -> str:
         pairs.append(f"'{key}', {connection.ops.quote_name(alias)}")
     row = f"json_object({', '.join(pairs)})"
     return f"COALESCE(json_group_array({row}), json_array())"
+
+
+def _oracle_json_array(query, connection) -> str:
+    pairs = []
+    for alias in selected_output_aliases(query, connection):
+        key = alias.replace("'", "''")
+        column = connection.ops.quote_name(alias)
+        pairs.append(f"'{key}' VALUE {column}")
+    row = "JSON_OBJECT(" + ", ".join(pairs) + " NULL ON NULL RETURNING CLOB)"
+    order = _oracle_aggregate_order(query, connection)
+    return (
+        f"COALESCE(JSON_ARRAYAGG({row}{order} RETURNING CLOB), "
+        "JSON_ARRAY(RETURNING CLOB))"
+    )
+
+
+def _oracle_aggregate_order(query, connection) -> str:
+    """Return an ``ORDER BY`` clause for columns the queryset already sorts."""
+    parts = []
+    for item in getattr(query, "order_by", ()):
+        if not isinstance(item, str):
+            continue
+        descending = item.startswith("-")
+        name = item[1:] if descending else item
+        column = connection.ops.quote_name(name)
+        parts.append(f"{column} DESC" if descending else column)
+    if not parts:
+        return ""
+    return " ORDER BY " + ", ".join(parts)

@@ -31,9 +31,16 @@ ruff format .
 ### Database Support
 
 Supported versions and backends are recorded in `docs/compatibility.md`.
-SQLite is the only backend executed by the test suite, on the `default` and
-`other` aliases. CI crosses Python 3.10–3.12 with Django 5.0–5.2. PostgreSQL,
-MySQL, and Oracle templates are experimental until those backends run in CI.
+SQLite is the release backend, on the `default` and `other` aliases. CI
+crosses Python 3.10–3.12 with Django 5.0–5.2. PostgreSQL and MySQL templates
+stay experimental. The Oracle container run is documented in `docs/oracle.md`
+and is not the release matrix. The `pytest` command above does not start
+Oracle and does not collect `tests/test_oracle_contract.py`.
+
+```bash
+export ORACLE_PASSWORD="$(openssl rand -hex 16)"
+make oracle-test
+```
 
 Vendor-specific SQL uses the connection that compiles the query.
 

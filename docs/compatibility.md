@@ -34,11 +34,13 @@ executes their returned values.
 
 ## Database policy
 
-SQLite is the only supported backend.
+SQLite is the only backend in the release matrix.
 
-PostgreSQL, MySQL, and Oracle strings exist in SQL templates. Those templates
-are experimental. They are not release support, because CI does not execute
-them and does not check returned values.
+PostgreSQL and MySQL templates are experimental. CI does not execute them.
+
+A separate blocking job runs the Oracle contract in `docs/oracle.md` on
+Python 3.12 and Django 5.2. That job is one pair, not this matrix, and it
+does not make every public helper an Oracle feature.
 
 Vendor-specific SQL is chosen from the connection Django passes to `as_sql`,
 including a non-default database alias. Construction does not freeze the
@@ -46,16 +48,16 @@ default connection's vendor.
 
 | API | SQLite, executed in tests | Other vendors |
 | --- | --- | --- |
-| `SumSubquery` | Integer, decimal, and float sums. Empty and all-null sums are 0. `pk` selects the primary key | Portable SQL, not executed in CI |
-| `CountSubquery` | `pk` counts rows. A nullable column skips nulls. An empty queryset is 0 | Portable SQL, not executed in CI |
-| `ExtractValueSubquery` | First row, slice, and bound `default`. An empty queryset is `NULL` | `LIMIT 1` is not valid on every backend |
-| `ExtractMultipleValuesSubquery` | SQLite joins columns with `\|\|` | PostgreSQL uses `\|\|`. Other vendors use `CONCAT` |
-| `JsonExtract` | Text, date, boolean, integer, and float values. A missing path is `NULL` | Template only |
-| `JsonExtractDate` | Date values tested | Template only |
-| `age_expr_from_date_expr` | Elapsed years against a reference date, or the database current date | PostgreSQL, MySQL, and Oracle templates only |
-| `JsonAggSubquery` | JSON array of objects, including null columns. An empty queryset is `[]`. Slice the queryset to keep order | Template only |
-| `ConcatValuesSubquery` | Rows joined by `:)(:`, columns by `(::)`. Values are not escaped. A null column drops the row unless `null` supplies a numeric literal. An empty queryset is `NULL`. Slice the queryset to keep order | PostgreSQL and MySQL templates. Oracle has no template |
-| `MethodFromSubquery` | SQLite JSON groups `{value, total}` ordered by element, nulls first. `COUNT` and `SUM` use 0 for all-null inputs. Empty input is `[]`. `mode="concat"` uses the same separators and returns `NULL` when empty | Other vendors are templates only |
+| `SumSubquery` | Integer, decimal, and float sums. Empty and all-null sums are 0. `pk` selects the primary key | Oracle contract in `docs/oracle.md`. PostgreSQL and MySQL are not executed |
+| `CountSubquery` | `pk` counts rows. A nullable column skips nulls. An empty queryset is 0 | Oracle contract in `docs/oracle.md`. PostgreSQL and MySQL are not executed |
+| `ExtractValueSubquery` | First row, slice, and bound `default`. An empty queryset is `NULL` | Oracle uses `FETCH FIRST 1 ROW ONLY`. PostgreSQL and MySQL are not executed |
+| `ExtractMultipleValuesSubquery` | SQLite joins columns with `\|\|` | Oracle uses `TO_NCHAR` and a national separator. PostgreSQL uses `\|\|`. MySQL uses `CONCAT` |
+| `JsonExtract` | Text, date, boolean, integer, and float values. A missing path is `NULL` | Oracle contract in `docs/oracle.md`. PostgreSQL and MySQL are templates only |
+| `JsonExtractDate` | Date values tested | Template only outside SQLite |
+| `age_expr_from_date_expr` | Elapsed years against a reference date, or the database current date | Oracle contract covers years, days, and calendar age. PostgreSQL and MySQL templates are not executed |
+| `JsonAggSubquery` | JSON array of objects, including null columns. An empty queryset is `[]`. Slice the queryset to keep order | Oracle contract in `docs/oracle.md`. PostgreSQL and MySQL templates are not executed |
+| `ConcatValuesSubquery` | Rows joined by `:)(:`, columns by `(::)`. Values are not escaped. A null column drops the row unless `null` supplies a numeric literal. An empty queryset is `NULL`. Slice the queryset to keep order | Oracle uses `LISTAGG` and reads an empty result as `""`. PostgreSQL and MySQL templates are not executed |
+| `MethodFromSubquery` | SQLite JSON groups `{value, total}` ordered by element, nulls first. `COUNT` and `SUM` use 0 for all-null inputs. Empty input is `[]`. `mode="concat"` uses the same separators and returns `NULL` when empty | Oracle contract in `docs/oracle.md`. An empty concat is `""`. Other vendors are templates only |
 
 Column names passed to these helpers must already be selected by the queryset.
 `pk` means the primary-key column. Any other token with SQL punctuation raises

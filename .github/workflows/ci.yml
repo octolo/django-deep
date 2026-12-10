@@ -15,8 +15,8 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      # Supported matrix: Python 3.10–3.12, Django 5.0–5.2, SQLite only.
-      # PostgreSQL, MySQL, and Oracle are not release targets.
+      # Release matrix: Python 3.10–3.12, Django 5.0–5.2, SQLite only.
+      # The oracle job below is one representative pair, not this matrix.
       matrix:
         python_version: ["3.10", "3.11", "3.12"]
         django_version: ["5.0.*", "5.1.*", "5.2.*"]
@@ -46,6 +46,52 @@ jobs:
           else
             python manage.py check
           fi
+
+  oracle:
+    name: Oracle contract Python 3.12 Django 5.2
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,oracle]" "Django==5.2.*"
+
+      - name: Start Oracle
+        run: |
+          set -euo pipefail
+          password="ci$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          echo "ORACLE_PASSWORD=$password" >> "$GITHUB_ENV"
+          docker compose -p django-deep-oracle -f docker-compose.oracle.yml up --detach --wait --wait-timeout 360
+
+      - name: Oracle contract
+        env:
+          DJANGO_DEEP_DATABASE: oracle
+        run: |
+          set -euo pipefail
+          python manage.py check --settings=tests.settings_oracle --database default
+          python -m pytest --ds=tests.settings_oracle tests/test_oracle_contract.py -q --tb=short
+
+      - name: Oracle diagnostics
+        if: failure()
+        run: |
+          docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' django-deep-oracle-test || true
+          docker compose -p django-deep-oracle -f docker-compose.oracle.yml logs --tail 40 || true
+
+      - name: Stop Oracle
+        if: always()
+        run: docker compose -p django-deep-oracle -f docker-compose.oracle.yml down --remove-orphans
 
   quality:
     name: Lint and security
@@ -77,7 +123,7 @@ jobs:
 
   build:
     name: Build django-deep
-    needs: [tests, quality]
+    needs: [tests, quality, oracle]
     runs-on: ubuntu-latest
     permissions:
       contents: read

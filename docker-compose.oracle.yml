@@ -1,0 +1,17 @@
+name: django-deep-oracle
+
+services:
+  oracle:
+    image: gvenzl/oracle-free:23.26.4-slim-faststart
+    container_name: django-deep-oracle-test
+    ports:
+      - "127.0.0.1:1521:1521"
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD:?Set ORACLE_PASSWORD}
+    shm_size: 1gb
+    healthcheck:
+      test: ["CMD", "/opt/oracle/healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s

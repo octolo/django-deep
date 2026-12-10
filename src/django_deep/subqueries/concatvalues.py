@@ -1,6 +1,7 @@
 from typing import Any, ClassVar, NoReturn, Optional
 
 from django.conf import settings
+from django.core.exceptions import FieldError
 from django.db.models import CharField, QuerySet, Subquery
 
 from django_deep.columns import numeric_literal, quote_selected_column
@@ -19,8 +20,9 @@ class ConcatValuesSubquery(Subquery):
     marker cannot be split again. A null column makes the row expression null,
     and SQLite then skips that row. Pass ``null=["column"]`` to replace that
     column with ``0`` before joining. An empty queryset returns ``NULL``.
-    Order follows a sliced queryset. SQLite uses ``group_concat``. Oracle has
-    no template.
+    Order follows a sliced queryset. SQLite uses ``group_concat``. Oracle uses
+    ``LISTAGG`` and ``TO_NCHAR`` so national-character columns can be joined.
+    An empty Oracle result is read back as an empty string.
     """
 
     separator: ClassVar[str] = concat_separator
@@ -36,6 +38,10 @@ class ConcatValuesSubquery(Subquery):
             "(SELECT group_concat(%(string_contact)s, '%(separator)s') "
             "FROM (%(subquery)s) %(name)s)"
         ),
+        "oracle": (
+            "(SELECT LISTAGG(%(string_contact)s, N'%(separator)s') "
+            "%(within_group)s FROM (%(subquery)s) %(name)s)"
+        ),
     }
     template_ifnull: ClassVar[str] = "COALESCE(%s, %s)"
     concat = f"'{concat_symbol}'"
@@ -50,8 +56,8 @@ class ConcatValuesSubquery(Subquery):
     def ifnull(self, field: str, **extra: Any) -> str:
         """Replace a listed column with a numeric literal when it is null."""
         bare = field.replace('"', "")
-        nulls = set(extra.get("null") or [])
-        if field not in nulls and bare not in nulls:
+        nulls = {str(name).lower() for name in (extra.get("null") or [])}
+        if field.lower() not in nulls and bare.lower() not in nulls:
             return field
         replacement = extra.get(f"{bare}_ifnull", extra.get(f"{field}_ifnull", "0"))
         replacement = numeric_literal(replacement, f"Null replacement for {bare!r}")
@@ -71,10 +77,12 @@ class ConcatValuesSubquery(Subquery):
         )
 
     def get_oracle_concat(self, fields: list, **extra: Any) -> str:
-        """Generate concatenation expression for Oracle."""
-        return f"||{self.concat}||".join(
-            [self.ifnull(field, **extra) for field in fields]
-        )
+        """Join columns as national text. A null column makes the row null."""
+        pieces = [f"TO_NCHAR({self.ifnull(field, **extra)})" for field in fields]
+        literal = self.concat
+        if not literal.upper().startswith("N"):
+            literal = f"N{literal}"
+        return f" || {literal} || ".join(pieces)
 
     def get_mysql_concat(self, fields: list, **extra: Any) -> str:
         """Generate concatenation expression for MySQL."""
@@ -125,6 +133,10 @@ class ConcatValuesSubquery(Subquery):
             for field in self.fields
         ]
         extra_context["string_contact"] = method(quoted, **context)
+        extra_context["name"] = connection.ops.quote_name(str(self.extra["name"]))
+        extra_context["within_group"] = ""
+        if self.vendor == "oracle":
+            extra_context["within_group"] = _oracle_within_group(self.query, connection)
         selected = template or self.templates.get(self.vendor)
         if not selected:
             self.raise_not_implemented("template")
@@ -135,6 +147,24 @@ class ConcatValuesSubquery(Subquery):
             template=selected,
             **extra_context,
         )
+
+
+def _oracle_within_group(query, connection) -> str:
+    """Order ``LISTAGG`` by the queryset ``order_by`` when those columns exist."""
+    parts = []
+    for item in getattr(query, "order_by", ()):
+        if not isinstance(item, str):
+            continue
+        descending = item.startswith("-")
+        name = item[1:] if descending else item
+        try:
+            column = quote_selected_column(connection, query, name)
+        except FieldError:
+            continue
+        parts.append(f"{column} DESC" if descending else column)
+    if not parts:
+        return ""
+    return "WITHIN GROUP (ORDER BY " + ", ".join(parts) + ")"
 
 
 def split_concat(stats: str, fields: list, **kwargs: Any) -> Any:

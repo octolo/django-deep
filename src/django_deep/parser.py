@@ -7,6 +7,48 @@ from django.db.models import Count, QuerySet
 from . import config as cfg
 from .filters.allowlist import FilterAllowlist
 
+_SYNTAX_ERROR = "Invalid syntax of the request interpreter"
+
+
+class _ExpressionLevel:
+    """Filters at one parenthesis level, with the operator before each join."""
+
+    def __init__(self) -> None:
+        self.items: list[Any] = []
+        self.operators: list[Any] = []
+
+    def add(self, item: Any) -> None:
+        """Append an expression. A pending OR binds it; otherwise AND does."""
+        if not item:
+            return
+        if self.items and len(self.operators) == len(self.items):
+            self.items.append(item)
+            return
+        if len(self.operators) != len(self.items) - (1 if self.items else 0):
+            raise SyntaxError(_SYNTAX_ERROR)
+        if self.items:
+            self.operators.append(operator.and_)
+        self.items.append(item)
+
+    def mark_or(self) -> None:
+        """Record an OR that must be followed by another expression."""
+        if not self.items or len(self.operators) != len(self.items) - 1:
+            raise SyntaxError(_SYNTAX_ERROR)
+        self.operators.append(operator.or_)
+
+    def fold(self) -> Any:
+        """Combine this level from left to right."""
+        if not self.items:
+            if self.operators:
+                raise SyntaxError(_SYNTAX_ERROR)
+            return False
+        if len(self.operators) != len(self.items) - 1:
+            raise SyntaxError(_SYNTAX_ERROR)
+        result = self.items[0]
+        for op, item in zip(self.operators, self.items[1:], strict=True):
+            result = op(result, item)
+        return result
+
 
 class DeepParser:
     """Parser for dynamic filter expressions."""
@@ -38,12 +80,7 @@ class DeepParser:
         **kwargs: Any,
     ) -> None:
         self.queryset = queryset
-        self.compiled: list[Any] = []
-        self.families: list[list[Any]] = []
-        self.context: list[str] = []
-        self.filter_idandargs: list[str] = []
-        self.operators: list[Any] = []
-        self.idorarg = ""
+        self._reset_expression()
         self.params = params or {}
         self.filters = {fltr.id: fltr for fltr in kwargs.get(self.Param._filters, [])}
         self.allowlist: Optional[FilterAllowlist] = kwargs.get("allowlist")
@@ -60,17 +97,23 @@ class DeepParser:
 
     def execute(self, input_str: Optional[str]) -> Any:
         """Parse input string and build filter expressions."""
-        if input_str:
-            for char in input_str:
-                self._consume(char)
-            if self.compiled:
-                self.compiled = self.apply_operators(self.compiled)
-
+        self._reset_expression()
+        if not input_str:
+            return False
+        for char in input_str:
+            self._consume(char)
         if self.context:
-            raise SyntaxError("Invalid syntax of the request interpreter")
-
-        compiled, self.compiled = self.compiled, []
+            raise SyntaxError(_SYNTAX_ERROR)
+        compiled = self._levels[-1].fold()
+        self._reset_expression()
         return compiled or False
+
+    def _reset_expression(self) -> None:
+        """Drop expression state so include and exclude cannot share operators."""
+        self.context: list[str] = []
+        self.filter_idandargs: list[str] = []
+        self.idorarg = ""
+        self._levels = [_ExpressionLevel()]
 
     def _consume(self, char: str) -> None:
         """Handle one character of a filter expression."""
@@ -88,7 +131,7 @@ class DeepParser:
         elif char == cfg._split and self.context and self.context[-1] == cfg._idorarg:
             self.add_idorarg()
         elif char == cfg._or:
-            self.operators.append(operator.or_)
+            self._levels[-1].mark_or()
 
     def _open_filter(self, char: str) -> None:
         if not self.context or self.context[-1] == cfg._family[0]:
@@ -105,7 +148,7 @@ class DeepParser:
             self.context[-1] = cfg._filter[0] + cfg._filter[1]
         elif char == cfg._family[0]:
             self.context.append(cfg._family[0])
-            self.families.append([])
+            self._levels.append(_ExpressionLevel())
 
     def _close_group(self, char: str) -> None:
         if self.context and self.context[-1] == cfg._idorarg:
@@ -122,8 +165,13 @@ class DeepParser:
             and self.context
             and self.context[-1] == cfg._family[0]
         ):
-            self.add_filter(self.apply_operators(self.families.pop()))
+            grouped = self._levels.pop().fold()
+            if grouped is False:
+                raise SyntaxError(_SYNTAX_ERROR)
+            self._levels[-1].add(grouped)
             self.context.pop()
+        else:
+            raise SyntaxError(_SYNTAX_ERROR)
 
     def add_idorarg(self) -> None:
         """Add current idorarg to filter_idandargs and reset."""
@@ -138,17 +186,18 @@ class DeepParser:
         self.idorarg += char
 
     def add_filter(self, fltr: Any) -> None:
-        """Add filter to compiled list or current family."""
+        """Add one filter to the current parenthesis level."""
         if fltr:
-            if self.families:
-                self.families[-1].append(fltr)
-            else:
-                self.compiled.append(fltr)
+            self._levels[-1].add(fltr)
 
     def get_filter_by_idandargs(self) -> Any:
-        """Resolve one ``f(id,arg)`` call. An unknown id raises FieldError."""
+        """Resolve one ``f(id,arg)`` call.
+
+        An empty call raises ``SyntaxError``. An unknown id raises
+        ``FieldError``.
+        """
         if not self.filter_idandargs:
-            return False
+            raise SyntaxError(_SYNTAX_ERROR)
         filter_id = self.filter_idandargs[0]
         if self.allowlist is not None:
             self.allowlist.require_filter(filter_id)
@@ -162,21 +211,6 @@ class DeepParser:
         )
         self.filter_idandargs = []
         return fltr.sql(self.params, params={fltr.param: args})
-
-    def apply_operators(self, filters: list) -> Any:
-        """Apply logical operators (AND, OR) to filters."""
-        if not filters:
-            return False
-
-        operator_func = operator.and_
-        result = filters[0]
-
-        for filter_item in filters[1:]:
-            if self.operators:
-                operator_func = self.operators.pop(0)
-            result = operator_func(result, filter_item)
-
-        return result
 
     def get_arg_order(self, arg: str) -> Optional[str]:
         """Get order field from argument with direction."""

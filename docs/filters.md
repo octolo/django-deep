@@ -24,12 +24,15 @@ can run. Parameters that do not match one of those fields are ignored.
 
 ## DeepFilterManager
 
-Each filter reads `params[filter.field]`.
+Each filter reads `params[filter.field]`. Activation keeps the configured
+`mask` and the other options set on that filter instance.
 
-- A missing or empty value does not apply that filter.
+- A missing key does not apply that filter. An empty string does not either.
+  `False` and `0` do apply. A present `None` filters with `isnull` when the
+  allowlist permits that lookup. An allowlist of `exact` alone rejects it.
 - A value prefixed with `-=` negates the filter with `~Q`.
-- A name in `mandatory_filters` that is missing or empty raises
-  `PermissionDenied`.
+- A name in `mandatory_filters` that is missing or an empty string raises
+  `PermissionDenied`. `False`, `0`, and `None` count as present.
 - Boolean text accepts `true`, `false`, `1`, `0`, `yes`, and `no`, without
   case sensitivity. Any other non-empty value raises `ValidationError`.
 - Integer, float, and decimal values raise `ValidationError` when conversion
@@ -37,7 +40,18 @@ Each filter reads `params[filter.field]`.
 - Date, time, and datetime values stay raw strings unless the filter sets
   `secure_date`, `secure_time`, or `secure_datetime`. Those flags parse with
   `fromisoformat` and raise `ValidationError` on invalid text.
-- `DeepListFilter` splits on `,` and uses the `in` lookup.
+- `DeepListFilter` splits on `,` and uses the `in` lookup. `choices` keeps
+  the request tokens. `converter` parses each token, for example `int` or
+  `uuid.UUID`.
+- `DeepMultipleChoiceFilter` is the same list filter with an `association`
+  from the accepted token to the stored value. It is exported from
+  `django_deep.filters`. When `choices` is set and every supplied token falls
+  outside it, the filter raises `ValidationError`.
+- `DeepRangeFilter` reads `low,high`. An empty side is an open bound.
+  `inclusive=(True, True)` uses `gte` and `lte`. `converter` parses each bound.
+- `DeepSearchFilter` splits the text on whitespace. Each term matches any of
+  `fields` with `lookup` (default `icontains`). `term_operator` is `and` or
+  `or` and is the only combination between terms.
 
 ## DeepParser grammar
 
@@ -54,12 +68,15 @@ provide `sql(request_params, params)`. An unknown id raises `FieldError`.
 When an allowlist is set, the id must be one of its filter names.
 
 `~` between filters at the same level is OR. Filters without `~` are AND.
-Parentheses group a family. There is no escape syntax: `,`, `(`, `)`, `f`,
-and `~` are always tokens.
+Parentheses group a family, and a `~` inside a group does not change the
+operator outside it. A `~` that does not stand between two expressions raises
+`SyntaxError`. There is no escape syntax: `,`, `(`, `)`, `f`, and `~` are
+always tokens.
 
 Request keys are `i` (include), `x` (exclude), and `o` (order). An empty
 include or exclude applies no `Q`. Text that does not start with `f` or `(`
-raises `SyntaxError`. An unclosed call also raises `SyntaxError`.
+raises `SyntaxError`. An unclosed call, a closing parenthesis with nothing
+open, an empty group, and `f()` with no id also raise `SyntaxError`.
 
 Order tokens are separated by `,`. A leading `-` sorts descending. `.` in a
 token becomes `__`. `order_enable=True` is required before `order_by` runs.
