@@ -23,7 +23,7 @@
    - SumSubquery, CountSubquery, JsonAggSubquery, ConcatValuesSubquery, MethodFromSubquery, ExtractValueSubquery
 
 4. **JsonExtract** (`functions/jsonextract.py`)
-   - JSON path extraction for PostgreSQL, MySQL, SQLite, Oracle
+   - JSON path extraction. SQLite is the tested backend. See `docs/compatibility.md`
 
 5. **MemoryQuerySet** (`queryset.py`)
    - In-memory queryset for testing
@@ -38,6 +38,7 @@
 - **Type hints**: All public APIs must have type hints
 - **Docstrings**: Google-style for public classes, methods, functions
 - **Testing**: pytest with pytest-django
+- **Compatibility**: `docs/compatibility.md` is the version and backend contract. Do not claim a database is supported without an executable test
 
 ---
 

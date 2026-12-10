@@ -1,7 +1,16 @@
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
-from django.db import connection as db_connection
-from django.db.models import CharField, QuerySet, Subquery
+from django.core.exceptions import FieldError
+from django.db.models import CharField, JSONField, QuerySet, Subquery
+
+from django_deep.columns import (
+    numeric_literal,
+    quote_selected_column,
+    validate_identifier,
+)
+from django_deep.vendor import connection_vendor
+
+_AGGREGATES = {"COUNT", "SUM", "MIN", "MAX", "AVG"}
 
 json_template = """(SELECT
     %(vendor_data)s AS %(name)s
@@ -26,14 +35,16 @@ GROUP BY %(group_by)s) as subquery) as s2)"""
 
 
 class MethodFromSubquery(Subquery):
-    """
-    A Django Subquery class to count the number of value in a JSON dataset
-    from a queryset.
-    
-    SECURITY NOTE: This class uses Django's parameter binding system.
-    All parameters passed via `extra` are automatically escaped by Django's ORM,
-    preventing SQL injection. The `field` and `group_by` parameters should
-    contain valid Django field names that are validated by the ORM.
+    """Expand a JSON array column, group by each element, then aggregate.
+
+    On SQLite, ``mode="json"`` returns a JSON list of objects ordered by the
+    element, with null elements first. Each object has ``value``, ``total``,
+    and any ``additional_fields``. ``COUNT`` and ``SUM`` use 0 when every
+    aggregated value is null. ``MIN``, ``MAX``, and ``AVG`` keep SQL null.
+    A null array, an empty array, and an empty queryset all return ``[]``.
+    ``mode="concat"`` joins ``value(::)total`` with ``:)(:``. A null element
+    becomes an empty string. No groups returns ``NULL``. Other vendors stay
+    experimental.
     """
 
     template_json = json_template
@@ -53,30 +64,31 @@ class MethodFromSubquery(Subquery):
         "oracle_method": "JSON_VALUE(%s, '$[*]')",
     }
     template_ifnull: ClassVar[str] = "COALESCE(%s, %s)"
-    concat: ClassVar[str] = "'(::)'"
+    concat = "'(::)'"
     output_field = CharField()
 
-    def raise_not_implemented(self, conf: str) -> None:
+    def raise_not_implemented(self, conf: str) -> NoReturn:
         """Raise NotImplementedError for unsupported vendor."""
         raise NotImplementedError(
             f"MethodFromSubquery {conf} is not implemented for {self.vendor}"
         )
 
     def ifnull(self, field: str, **extra: Any) -> str:
-        """Apply COALESCE if field is in null list."""
-        if field in extra.get("null", []):
-            return self.template_ifnull % (
-                field,
-                extra.get(f"{field}_ifnull", "0"),
-            )
-        return field
+        """Replace a listed column with a numeric literal when it is null."""
+        if field not in extra.get("null", []):
+            return field
+        replacement = numeric_literal(
+            extra.get(f"{field}_ifnull", "0"),
+            f"Null replacement for {field!r}",
+        )
+        return self.template_ifnull % (field, replacement)
 
     def get_concat(self, fields: list, **extra: Any) -> str:
         """Generate CONCAT expression for MySQL/SQLite."""
         fs = [self.ifnull(field, **extra) for field in fields]
         concat_str = f"|{self.concat}|".join(fs)
         fs = concat_str.split("|")
-        return f'CONCAT({", ".join(fs)})'
+        return f"CONCAT({', '.join(fs)})"
 
     def get_postgresql_concat(self, fields: list, **extra: Any) -> str:
         """Generate concatenation expression for PostgreSQL."""
@@ -98,56 +110,131 @@ class MethodFromSubquery(Subquery):
         """Generate concatenation expression for SQLite."""
         return self.get_concat(fields, **extra)
 
-    def __init__(
-        self, queryset: QuerySet, agg_field: str, **extra: Any
-    ) -> None:
-        """
-        Initialize the MethodFromSubquery with the given queryset and agg field.
+    def __init__(self, queryset: QuerySet, agg_field: str, **extra: Any) -> None:
+        """Initialize the array grouping.
 
-        :param queryset: The queryset to aggregate JSON values from
-        :param agg_field: The field to aggregate values from JSON
-        :param extra: Additional parameters
+        Args:
+            queryset: Rows whose ``agg_field`` contains a JSON array.
+            agg_field: Selected JSON column to expand.
+            **extra: ``mode``, ``method``, ``method_field``, and grouping names.
         """
-        self.vendor = db_connection.vendor
-        if self.vendor + "_method" not in self.templates:
+        self.agg_field = validate_identifier(agg_field)
+        mode = extra.pop("mode", "json")
+        if mode not in {"json", "concat"}:
+            raise FieldError(f"Invalid MethodFromSubquery mode: {mode!r}.")
+        self._agg_mode = "_" + mode
+        self._add_fields = [
+            validate_identifier(name) for name in extra.get("additional_fields", [])
+        ]
+        self._group_by = [
+            validate_identifier(name) for name in extra.get("group_by", [])
+        ]
+        method = extra.get("method", "COUNT")
+        validate_identifier(method, kind="aggregate")
+        if method.upper() not in _AGGREGATES:
+            raise FieldError(f"Invalid aggregate name: {method!r}.")
+        extra["method"] = method
+        extra["method_field"] = validate_identifier(extra.get("method_field", "id"))
+        extra["name"] = validate_identifier(
+            extra.get("name", "_method_from"), kind="alias"
+        )
+        extra["valagg"] = validate_identifier(
+            extra.get("valagg", "valagg"), kind="alias"
+        )
+        extra["valmethod"] = validate_identifier(
+            extra.get("valmethod", "total"), kind="alias"
+        )
+        result_field = JSONField() if mode == "json" else CharField()
+        super().__init__(queryset, output_field=result_field, **extra)
+
+    def as_sql(
+        self,
+        compiler: Any,
+        connection: Any,
+        template: str | None = None,
+        **extra_context: Any,
+    ) -> tuple:
+        """Compile the method aggregate for ``connection``'s vendor."""
+        self.vendor = connection_vendor(connection)
+        if self.vendor == "sqlite":
+            return self._as_sqlite(compiler, connection)
+        quote = connection.ops.quote_name
+        template_key = f"{self.vendor}_method"
+        if template_key not in self.templates:
             self.raise_not_implemented("method")
+        extra_context["vendor_method"] = self.templates[template_key] % quote(
+            self.agg_field
+        )
+        extra_context["method_field"] = quote(self.extra["method_field"])
+        additional = ", ".join(quote(name) for name in self._add_fields)
+        extra_context["additional"] = f"{additional}," if additional else ""
+        group_by = ", ".join(quote(name) for name in self._group_by)
+        valagg = self.extra["valagg"]
+        extra_context["group_by"] = f"{group_by}, {valagg}" if group_by else valagg
+        data_key = self.vendor + self._agg_mode
+        if data_key not in self.templates:
+            self.raise_not_implemented(self._agg_mode)
+        extra_context["vendor_data"] = self.templates[data_key]
+        selected = template or getattr(self, f"template{self._agg_mode}")
+        self.template = selected
+        if self._agg_mode == "_concat":
+            fields = [
+                *[quote(name) for name in self._add_fields],
+                quote(valagg),
+                quote(self.extra["valmethod"]),
+            ]
+            method_name = f"get_{self.vendor}_concat"
+            self.concat = self.extra.get("concat", self.concat)
+            method = getattr(self, method_name, None)
+            if method is None:
+                self.raise_not_implemented(method_name)
+            context = {**self.extra, **extra_context}
+            extra_context["concat_fields"] = method(fields, **context)
+        return super().as_sql(
+            compiler,
+            connection,
+            template=selected,
+            **extra_context,
+        )
+
+    def _as_sqlite(self, compiler: Any, connection: Any) -> tuple:
+        """Return grouped JSON-array aggregates for SQLite."""
+        inner_sql, inner_params = self.query.as_sql(compiler, connection)
+        array_column = quote_selected_column(connection, self.query, self.agg_field)
+        value_column = quote_selected_column(
+            connection, self.query, self.extra["method_field"]
+        )
+        method = self.extra["method"]
+        aggregate = f"{method}(s1.{value_column})"
+        if method.upper() in {"COUNT", "SUM"}:
+            aggregate = f"COALESCE({aggregate}, 0)"
+        group_columns = []
+        for name in [*self._add_fields, *self._group_by]:
+            quoted = quote_selected_column(connection, self.query, name)
+            if quoted not in group_columns:
+                group_columns.append(quoted)
+        selected_extra = ", ".join(f"s1.{column}" for column in group_columns)
+        if selected_extra:
+            selected_extra = f"{selected_extra}, "
+        group_by = ", ".join([*group_columns, "valagg"])
+        grouped = (
+            f"SELECT {selected_extra}json_each.value AS valagg, "
+            f"{aggregate} AS total "
+            f"FROM {inner_sql} AS s1, json_each(s1.{array_column}) "
+            f"GROUP BY {group_by}"
+        )
+        if self._agg_mode == "_concat":
+            payload = "group_concat(COALESCE(valagg, '') || '(::)' || total, ':)(:')"
         else:
-            template_key = f"{self.vendor}_method"
-            extra["vendor_method"] = self.templates[template_key] % agg_field
-
-        agg_mode = "_" + extra.pop("mode", "json")
-        if self.vendor + agg_mode not in self.templates:
-            self.raise_not_implemented(agg_mode)
-        else:
-            extra["vendor_data"] = self.templates[self.vendor + agg_mode]
-            self.template = getattr(self, f"template{agg_mode}")
-
-        add_fields = extra.get("additional_fields", [])
-        group_by = extra.get("group_by", [])
-
-        extra["method"] = extra.get("method", "COUNT")
-        extra["method_field"] = extra.get("method_field", "id")
-        extra["name"] = extra.get("name", "_method_from")
-        extra["valagg"] = extra.get("valagg", "valagg")
-        extra["valmethod"] = extra.get("valmethod", "total")
-        extra["additional"] = ", ".join(f'"{f}"' for f in add_fields)
-
-        if extra["additional"]:
-            extra["additional"] += ","
-
-        extra["group_by"] = ", ".join(f'"{field}"' for field in group_by)
-        if extra["group_by"]:
-            extra["group_by"] = extra["group_by"] + ", " + extra["valagg"]
-        else:
-            extra["group_by"] = extra["valagg"]
-
-        if agg_mode == "_concat":
-            fields = [*add_fields, extra["valagg"], extra["valmethod"]]
-            getm = f"get_{self.vendor}_concat"
-            self.concat = extra.get("concat", self.concat)
-            method = getattr(self, getm, None)
-            if method:
-                extra["concat_fields"] = method(fields, **extra)
-            else:
-                self.raise_not_implemented(getm)
-        super().__init__(queryset, output_field=CharField(), **extra)
+            pairs = [
+                f"'{name}', {quote_selected_column(connection, self.query, name)}"
+                for name in self._add_fields
+            ]
+            pairs.extend(["'value', valagg", "'total', total"])
+            payload = (
+                "COALESCE(json_group_array(json_object("
+                + ", ".join(pairs)
+                + ")), json_array())"
+            )
+        sql = f"(SELECT {payload} FROM ({grouped}) AS grouped ORDER BY valagg)"
+        return sql, inner_params

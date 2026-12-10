@@ -57,6 +57,9 @@ class Email(BaseModel):
         User, on_delete=models.CASCADE, related_name="user_to_emails"
     )
     email = models.EmailField(unique=True)
+    metadata = models.JSONField(blank=True, null=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)
+    score = models.FloatField(blank=True, null=True)
 
     def __str__(self):
         return self.email

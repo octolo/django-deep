@@ -15,6 +15,8 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
+      # Supported matrix: Python 3.10–3.12, Django 5.0–5.2, SQLite only.
+      # PostgreSQL, MySQL, and Oracle are not release targets.
       matrix:
         python_version: ["3.10", "3.11", "3.12"]
         django_version: ["5.0.*", "5.1.*", "5.2.*"]

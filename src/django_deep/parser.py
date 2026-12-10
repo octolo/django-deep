@@ -1,15 +1,17 @@
 import operator
 from typing import Any, Optional
 
+from django.core.exceptions import FieldError
 from django.db.models import Count, QuerySet
 
 from . import config as cfg
+from .filters.allowlist import FilterAllowlist
 
 
 class DeepParser:
     """Parser for dynamic filter expressions."""
 
-    filters: Optional[dict] = None
+    filters: dict[str, Any]
     include: Optional[Any] = None
     excludes: Optional[Any] = None
     order: Optional[str] = None
@@ -36,14 +38,15 @@ class DeepParser:
         **kwargs: Any,
     ) -> None:
         self.queryset = queryset
-        self.compiled = []
-        self.families = []
-        self.context = []
-        self.filter_idandargs = []
-        self.operators = []
+        self.compiled: list[Any] = []
+        self.families: list[list[Any]] = []
+        self.context: list[str] = []
+        self.filter_idandargs: list[str] = []
+        self.operators: list[Any] = []
         self.idorarg = ""
         self.params = params or {}
         self.filters = {fltr.id: fltr for fltr in kwargs.get(self.Param._filters, [])}
+        self.allowlist: Optional[FilterAllowlist] = kwargs.get("allowlist")
         self.tokens = cfg._filter + cfg._family + [cfg._split, cfg._or]
         self.include = self.execute(self.params.get(self.Param._include, False))
         self.exclude = self.execute(self.params.get(self.Param._exclude, False))
@@ -59,55 +62,7 @@ class DeepParser:
         """Parse input string and build filter expressions."""
         if input_str:
             for char in input_str:
-                if char in self.tokens:
-                    if char == cfg._filter[0]:
-                        if not self.context or self.context[-1] == cfg._family[0]:
-                            self.context.append(cfg._filter[0])
-                        else:
-                            self.concate_idorarg(char)
-
-                    elif char in {cfg._filter[1], cfg._family[0]}:
-                        if (
-                            self.context
-                            and self.context[-1] == cfg._filter[0]
-                            and char == cfg._filter[1]
-                        ):
-                            self.context[-1] = cfg._filter[0] + cfg._filter[1]
-                        elif char == cfg._family[0]:
-                            self.context.append(cfg._family[0])
-                            self.families.append([])
-
-                    elif char in {cfg._filter[2], cfg._family[1]}:
-                        if self.context and self.context[-1] == cfg._idorarg:
-                            self.add_idorarg()
-
-                        if (
-                            char == cfg._filter[2]
-                            and self.context
-                            and self.context[-1] == cfg._filter[0] + cfg._filter[1]
-                        ):
-                            self.context.pop()
-                            self.add_filter(self.get_filter_by_idandargs())
-                        elif (
-                            char == cfg._family[1]
-                            and self.context
-                            and self.context[-1] == cfg._family[0]
-                        ):
-                            self.add_filter(self.apply_operators(self.families.pop()))
-                            self.context.pop()
-
-                    elif char == cfg._split:
-                        if self.context and self.context[-1] == cfg._idorarg:
-                            self.add_idorarg()
-
-                    elif char == cfg._or:
-                        self.operators.append(operator.or_)
-
-                elif not self.context:
-                    raise SyntaxError("Request interpreter needs a starting condition")
-                else:
-                    self.concate_idorarg(char)
-
+                self._consume(char)
             if self.compiled:
                 self.compiled = self.apply_operators(self.compiled)
 
@@ -116,6 +71,59 @@ class DeepParser:
 
         compiled, self.compiled = self.compiled, []
         return compiled or False
+
+    def _consume(self, char: str) -> None:
+        """Handle one character of a filter expression."""
+        if char not in self.tokens:
+            if not self.context:
+                raise SyntaxError("Request interpreter needs a starting condition")
+            self.concate_idorarg(char)
+            return
+        if char == cfg._filter[0]:
+            self._open_filter(char)
+        elif char in {cfg._filter[1], cfg._family[0]}:
+            self._open_group(char)
+        elif char in {cfg._filter[2], cfg._family[1]}:
+            self._close_group(char)
+        elif char == cfg._split and self.context and self.context[-1] == cfg._idorarg:
+            self.add_idorarg()
+        elif char == cfg._or:
+            self.operators.append(operator.or_)
+
+    def _open_filter(self, char: str) -> None:
+        if not self.context or self.context[-1] == cfg._family[0]:
+            self.context.append(cfg._filter[0])
+        else:
+            self.concate_idorarg(char)
+
+    def _open_group(self, char: str) -> None:
+        if (
+            self.context
+            and self.context[-1] == cfg._filter[0]
+            and char == cfg._filter[1]
+        ):
+            self.context[-1] = cfg._filter[0] + cfg._filter[1]
+        elif char == cfg._family[0]:
+            self.context.append(cfg._family[0])
+            self.families.append([])
+
+    def _close_group(self, char: str) -> None:
+        if self.context and self.context[-1] == cfg._idorarg:
+            self.add_idorarg()
+        if (
+            char == cfg._filter[2]
+            and self.context
+            and self.context[-1] == cfg._filter[0] + cfg._filter[1]
+        ):
+            self.context.pop()
+            self.add_filter(self.get_filter_by_idandargs())
+        elif (
+            char == cfg._family[1]
+            and self.context
+            and self.context[-1] == cfg._family[0]
+        ):
+            self.add_filter(self.apply_operators(self.families.pop()))
+            self.context.pop()
 
     def add_idorarg(self) -> None:
         """Add current idorarg to filter_idandargs and reset."""
@@ -138,19 +146,22 @@ class DeepParser:
                 self.compiled.append(fltr)
 
     def get_filter_by_idandargs(self) -> Any:
-        if (
-            self.filter_idandargs
-            and self.filter_idandargs[0] in self.filters
-        ):
-            fltr = self.filters[self.filter_idandargs[0]]
-            args = (
-                self.filter_idandargs[1]
-                if len(self.filter_idandargs) == 2
-                else cfg._split.join(self.filter_idandargs[1:])
-            )
-            self.filter_idandargs = []
-            return fltr.sql(self.params, params={fltr.param: args})
-        return False
+        """Resolve one ``f(id,arg)`` call. An unknown id raises FieldError."""
+        if not self.filter_idandargs:
+            return False
+        filter_id = self.filter_idandargs[0]
+        if self.allowlist is not None:
+            self.allowlist.require_filter(filter_id)
+        fltr = self.filters.get(filter_id)
+        if fltr is None:
+            raise FieldError(f"Unknown filter '{filter_id}'.")
+        args = (
+            self.filter_idandargs[1]
+            if len(self.filter_idandargs) == 2
+            else cfg._split.join(self.filter_idandargs[1:])
+        )
+        self.filter_idandargs = []
+        return fltr.sql(self.params, params={fltr.param: args})
 
     def apply_operators(self, filters: list) -> Any:
         """Apply logical operators (AND, OR) to filters."""
@@ -172,9 +183,11 @@ class DeepParser:
         assoc = arg.replace("-", "")
         direc = "-" if arg.startswith("-") else ""
         field = self.order_association.get(assoc, assoc)
-        if not self.order_authorized or assoc in self.order_authorized:
-            return direc + field
-        return None
+        if self.allowlist is not None:
+            self.allowlist.require_order(assoc)
+        elif self.order_authorized and assoc not in self.order_authorized:
+            raise FieldError(f"Ordering by '{assoc}' is not allowed.")
+        return direc + field
 
     def order_by(self) -> list:
         args = []

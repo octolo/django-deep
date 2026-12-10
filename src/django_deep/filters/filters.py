@@ -1,8 +1,9 @@
 import decimal
 import logging
 from datetime import date, datetime
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_time
@@ -10,19 +11,38 @@ from django.utils.dateparse import parse_time
 logger = logging.getLogger(__name__)
 
 
-def secure_datetime(
-    dt: Union[str, datetime], iso: bool = True
-) -> datetime:
-    """
-    Return timezone-aware datetime.
+def _convert(
+    converter: Callable[[Any], Any], value: Any, field: str | None, kind: str
+) -> Any:
+    """Convert a request value or raise ValidationError."""
+    try:
+        return converter(value)
+    except (TypeError, ValueError, decimal.InvalidOperation) as exc:
+        raise ValidationError(f"Invalid {kind} for '{field}'.") from exc
 
-    If datetime is naive, converts to active timezone.
+
+def secure_datetime(dt: Union[str, datetime], iso: bool = True) -> datetime:
+    """Return a timezone-aware datetime.
+
+    Args:
+        dt: A datetime, or an ISO string when ``iso`` is false.
+        iso: When false, parse ``dt`` with ``fromisoformat``.
+
+    Raises:
+        ValidationError: ``dt`` is not a datetime after parsing.
     """
-    if not iso:
-        dt = datetime.fromisoformat(dt)
-    if timezone.is_naive(dt):
-        return timezone.make_aware(dt)
-    return dt
+    parsed: datetime
+    if iso:
+        if not isinstance(dt, datetime):
+            raise ValidationError("Invalid datetime.")
+        parsed = dt
+    else:
+        if not isinstance(dt, str):
+            raise ValidationError("Invalid datetime.")
+        parsed = datetime.fromisoformat(dt)
+    if timezone.is_naive(parsed):
+        return timezone.make_aware(parsed)
+    return parsed
 
 
 def secure_time(t: str) -> Any:
@@ -61,7 +81,8 @@ class DeepBaseFilter:
 
     def get_field(self) -> str:
         """Get field name with mask if applicable."""
-        return f"{self.field}__{self.mask}" if self.mask else self.field
+        name = self.field or ""
+        return f"{name}__{self.mask}" if self.mask else name
 
     def get_value(self) -> Any:
         """Get filter value."""
@@ -110,9 +131,14 @@ class DeepBooleanFilter(DeepBaseFilter):
         return isinstance(self.get_value(), bool)
 
     def get_value(self) -> Optional[bool]:
-        """Get boolean value."""
+        """Get boolean value. Unrecognized text raises ValidationError."""
         value = super().get_value()
-        return self.check_value(value) if value is not None else None
+        if value is None or value == "":
+            return None
+        checked = self.check_value(value)
+        if checked is None:
+            raise ValidationError(f"Invalid boolean for '{self.field}'.")
+        return checked
 
 
 class DeepIntegerFilter(DeepBaseFilter):
@@ -120,35 +146,33 @@ class DeepIntegerFilter(DeepBaseFilter):
 
     def get_value(self) -> int:
         """Convert value to integer."""
-        return int(super().get_value())
+        return _convert(int, super().get_value(), self.field, "integer")
 
 
 class DeepFloatFilter(DeepBaseFilter):
     """Filter for float equality."""
 
-    def get_value(self) -> Optional[float]:
+    def get_value(self) -> float:
         """Convert value to float."""
         value = super().get_value()
-        if isinstance(value, str):
-            return float(value)
-        if isinstance(value, (int, float)):
-            return float(value)
-        return None
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise ValidationError(f"Invalid float for '{self.field}'.")
+        return _convert(float, value, self.field, "float")
 
 
 class DeepDecimalFilter(DeepBaseFilter):
     """Filter for decimal equality."""
 
-    def get_value(self) -> Optional[decimal.Decimal]:
+    def get_value(self) -> decimal.Decimal:
         """Convert value to Decimal."""
         value = super().get_value()
-        if isinstance(value, str):
-            return decimal.Decimal(value)
-        elif isinstance(value, (int, float)):
-            return decimal.Decimal(str(value))
-        elif isinstance(value, decimal.Decimal):
+        if isinstance(value, bool):
+            raise ValidationError(f"Invalid decimal for '{self.field}'.")
+        if isinstance(value, float):
+            value = str(value)
+        if isinstance(value, decimal.Decimal):
             return value
-        return None
+        return _convert(decimal.Decimal, value, self.field, "decimal")
 
 
 class DeepDateFilter(DeepBaseFilter):
@@ -159,7 +183,14 @@ class DeepDateFilter(DeepBaseFilter):
     def get_value(self) -> Any:
         """Get date value, optionally secured."""
         value = super().get_value()
-        return secure_datetime(value, False).date() if self.secure_date else value
+        if not self.secure_date:
+            return value
+        return _convert(
+            lambda raw: secure_datetime(raw, False).date(),
+            value,
+            self.field,
+            "date",
+        )
 
 
 class DeepTimeFilter(DeepBaseFilter):
@@ -170,7 +201,9 @@ class DeepTimeFilter(DeepBaseFilter):
     def get_value(self) -> Any:
         """Get time value, optionally secured."""
         value = super().get_value()
-        return secure_time(value) if self.secure_time else value
+        if not self.secure_time:
+            return value
+        return _convert(secure_time, value, self.field, "time")
 
 
 class DeepDateTimeFilter(DeepBaseFilter):
@@ -181,7 +214,14 @@ class DeepDateTimeFilter(DeepBaseFilter):
     def get_value(self) -> Any:
         """Get datetime value, optionally secured."""
         value = super().get_value()
-        return secure_datetime(value, False) if self.secure_datetime else value
+        if not self.secure_datetime:
+            return value
+        return _convert(
+            lambda raw: secure_datetime(raw, False),
+            value,
+            self.field,
+            "datetime",
+        )
 
 
 class DeepListFilter(DeepBaseFilter):

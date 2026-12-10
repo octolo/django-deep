@@ -1,16 +1,24 @@
 from typing import Any, ClassVar, Optional
 
-from django.db.models import PositiveIntegerField, QuerySet, Subquery
+from django.db.models import (
+    DecimalField,
+    Field,
+    FloatField,
+    IntegerField,
+    QuerySet,
+    Subquery,
+)
+
+from django_deep.columns import find_field, quote_selected_column
 
 
 class SumSubquery(Subquery):
-    """
-    A Django Subquery class to sum the values from a queryset.
-    
-    SECURITY NOTE: This class uses Django's parameter binding system.
-    All parameters passed via `extra` are automatically escaped by Django's ORM,
-    preventing SQL injection. The `sum_field` parameter should be a valid
-    Django field name that is validated by the ORM.
+    """Sum a selected column from a queryset.
+
+    An empty queryset and a queryset whose values are all null both return 0.
+    SQL ``SUM`` skips nulls. ``sum_field`` must be a selected column name or
+    ``pk``. The numeric type follows the model field unless ``output_field``
+    is passed.
     """
 
     template: ClassVar[str] = (
@@ -20,57 +28,83 @@ class SumSubquery(Subquery):
     def __init__(
         self,
         queryset: QuerySet,
-        output_field: Optional[PositiveIntegerField] = None,
+        output_field: Optional[Field] = None,
         *,
         sum_field: str,
         **extra: Any,
     ) -> None:
-        """
-        Initialize the SumSubquery with the given queryset and sum field.
+        """Initialize the sum.
 
-        :param queryset: The queryset to sum values from
-        :param output_field: The output field type
-        :param sum_field: The field to sum values from
-        :param extra: Additional parameters
+        Args:
+            queryset: Rows to sum. The queryset is not modified.
+            output_field: Result type. Inferred from ``sum_field`` when omitted.
+            sum_field: Selected column name, or ``pk``.
+            **extra: Template values. ``name`` defaults to ``_sum``.
         """
-        print(f"Initializing SumSubquery with sum_field: {sum_field} and extra: {extra}")
-        extra["sum_field"] = sum_field
+        self.sum_field = sum_field
         extra["name"] = extra.get("name", "_sum")
-        self.output_field = output_field
-        super().__init__(queryset, output_field, **extra)
+        super().__init__(
+            queryset,
+            output_field or _output_field_for_sum(queryset, sum_field),
+            **extra,
+        )
+
+    def as_sql(self, compiler: Any, connection: Any, **extra_context: Any) -> tuple:
+        """Compile the sum for ``connection``."""
+        extra_context["sum_field"] = quote_selected_column(
+            connection, self.query, self.sum_field
+        )
+        return super().as_sql(compiler, connection, **extra_context)
 
 
 class CountSubquery(Subquery):
-    """
-    A Django Subquery class to count the number of rows from a queryset.
-    
-    SECURITY NOTE: This class uses Django's parameter binding system.
-    All parameters passed via `extra` are automatically escaped by Django's ORM,
-    preventing SQL injection. The `count_field` parameter should be a valid
-    Django field name that is validated by the ORM.
+    """Count selected values from a queryset.
+
+    The default ``count_field`` is ``pk``, resolved to the primary-key column.
+    ``COUNT`` ignores nulls, so a nullable column counts only non-null values.
+    An empty queryset returns 0.
     """
 
     template: ClassVar[str] = (
         "(SELECT COALESCE(COUNT(%(count_field)s), 0) FROM (%(subquery)s) %(name)s)"
     )
-    output_field = PositiveIntegerField()
+    output_field = IntegerField()
 
     def __init__(
         self,
         queryset: QuerySet,
-        output_field: Optional[PositiveIntegerField] = None,
+        output_field: Optional[Field] = None,
         *,
         count_field: str = "pk",
         **extra: Any,
     ) -> None:
-        """
-        Initialize the CountSubquery with the given queryset and count field.
+        """Initialize the count.
 
-        :param queryset: The queryset to count rows from
-        :param output_field: The output field type
-        :param count_field: The field to count values from
-        :param extra: Additional parameters
+        Args:
+            queryset: Rows to count. The queryset is not modified.
+            output_field: Result type. Defaults to an integer.
+            count_field: Selected column name, or ``pk``.
+            **extra: Template values. ``name`` defaults to ``_count``.
         """
-        extra["count_field"] = count_field
+        self.count_field = count_field
         extra["name"] = extra.get("name", "_count")
         super().__init__(queryset, output_field, **extra)
+
+    def as_sql(self, compiler: Any, connection: Any, **extra_context: Any) -> tuple:
+        """Compile the count for ``connection``."""
+        extra_context["count_field"] = quote_selected_column(
+            connection, self.query, self.count_field
+        )
+        return super().as_sql(compiler, connection, **extra_context)
+
+
+def _output_field_for_sum(queryset: QuerySet, sum_field: str) -> Field:
+    field = find_field(queryset.model, sum_field)
+    if isinstance(field, DecimalField):
+        return DecimalField(
+            max_digits=field.max_digits,
+            decimal_places=field.decimal_places,
+        )
+    if isinstance(field, FloatField):
+        return FloatField()
+    return IntegerField()

@@ -1,3 +1,4 @@
+from .allowlist import FilterAllowlist
 from .manager import DeepFilterManager
 from .filters import (
     DeepBaseFilter,
@@ -30,6 +31,7 @@ deep_filters_association = {
 
 __all__ = [
     "DeepFilterManager",
+    "FilterAllowlist",
     "DeepBaseFilter",
     "DeepStringFilter",
     "DeepBooleanFilter",

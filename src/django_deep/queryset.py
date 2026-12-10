@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
 from django.db.models import Model
@@ -6,10 +6,22 @@ from django.db.models.query import QuerySet
 from django.db.models.sql import Query
 
 
+def _order_key(item: Any, field: str) -> Any:
+    return getattr(item, field, None)
+
+
 class MemoryQuerySet(QuerySet):
-    """
-    A QuerySet that operates in memory,
-    useful for testing or when the data is already loaded.
+    """In-memory cache for tests. It is not a database queryset.
+
+    Supported operations read the instances passed at construction:
+    ``all``, ``count``, ``filter`` on exact attributes, ``order_by`` on those
+    attributes, ``get``, iteration, and slicing. ``filter`` and ``get`` compare
+    attribute values with ``==``. A lookup name such as ``username__in`` raises
+    ``AttributeError``. Positional ``Q`` objects raise ``TypeError``.
+
+    ``exclude``, annotations, aggregation, ``values``, relations,
+    ``select_related``, ``prefetch_related``, writes, and transactions raise
+    ``NotImplementedError``.
     """
 
     def __init__(
@@ -61,7 +73,11 @@ class MemoryQuerySet(QuerySet):
         return len(self._result_cache)
 
     def filter(self, *args: Any, **kwargs: Any) -> "MemoryQuerySet":
-        """Filter result cache by attribute values."""
+        """Filter result cache by exact attribute values."""
+        if args:
+            raise TypeError(
+                "MemoryQuerySet.filter does not accept positional arguments."
+            )
         rslt = self._result_cache
         for attr, value in kwargs.items():
             rslt = [obj for obj in rslt if getattr(obj, attr) == value]
@@ -81,7 +97,11 @@ class MemoryQuerySet(QuerySet):
             if field.startswith("-"):
                 reverse = True
                 field = field[1:]  # noqa: PLW2901
-            rslt = sorted(rslt, key=lambda x: getattr(x, field, None), reverse=reverse)
+            rslt = sorted(
+                rslt,
+                key=lambda item: _order_key(item, field),
+                reverse=reverse,
+            )
         return self.__class__(
             self.model,
             rslt,
@@ -105,3 +125,51 @@ class MemoryQuerySet(QuerySet):
         raise MultipleObjectsReturned(
             f"Multiple {self.model.__name__} objects returned."
         )
+
+    def _unsupported(self, name: str) -> NoReturn:
+        raise NotImplementedError(f"MemoryQuerySet does not implement {name}.")
+
+    def exclude(self, *args: Any, **kwargs: Any) -> "MemoryQuerySet":
+        self._unsupported("exclude")
+
+    def annotate(self, *args: Any, **kwargs: Any) -> "MemoryQuerySet":
+        self._unsupported("annotate")
+
+    def alias(self, *args: Any, **kwargs: Any) -> "MemoryQuerySet":
+        self._unsupported("alias")
+
+    def aggregate(self, *args: Any, **kwargs: Any) -> dict:
+        self._unsupported("aggregate")
+
+    def distinct(self, *field_names: str) -> "MemoryQuerySet":
+        self._unsupported("distinct")
+
+    def values(self, *fields: str, **expressions: Any) -> "MemoryQuerySet":
+        del expressions
+        self._unsupported("values")
+
+    def values_list(self, *fields: str, flat: bool = False, named: bool = False):
+        del flat, named
+        self._unsupported("values_list")
+
+    def select_related(self, *fields: str) -> "MemoryQuerySet":
+        self._unsupported("select_related")
+
+    def prefetch_related(self, *lookups: Any) -> "MemoryQuerySet":
+        self._unsupported("prefetch_related")
+
+    def select_for_update(self, *args: Any, **kwargs: Any) -> "MemoryQuerySet":
+        self._unsupported("select_for_update")
+
+    def update(self, **kwargs: Any) -> int:
+        self._unsupported("update")
+
+    def delete(self) -> tuple:
+        self._unsupported("delete")
+
+    def create(self, **kwargs: Any) -> Any:
+        self._unsupported("create")
+
+    def bulk_create(self, objs: list, *args: Any, **kwargs: Any) -> list:
+        del objs
+        self._unsupported("bulk_create")

@@ -3,6 +3,8 @@ from typing import Any, Optional
 from django.core.exceptions import PermissionDenied
 from django.db.models import Q, QuerySet
 
+from django_deep.filters.allowlist import FilterAllowlist
+
 
 class DeepFilterManager:
     """
@@ -16,19 +18,25 @@ class DeepFilterManager:
         self,
         filters: Optional[list] = None,
         mandatory_filters: Optional[list] = None,
+        allowlist: Optional[FilterAllowlist] = None,
     ):
         """
         Initialize the filter manager.
 
         :param filters: List of filter instances to apply
         :param mandatory_filters: List of mandatory filter names
+        :param allowlist: Optional field and lookup allowlist
         """
         self.filters = filters or []
         self.mandatory_filters = mandatory_filters or []
+        self.allowlist = allowlist
+        if allowlist is not None:
+            for filter_instance in self.filters:
+                allowlist.require_filter(
+                    filter_instance.field, filter_instance.mask or "exact"
+                )
 
-    def activate_filter(
-        self, params: dict, filter_instance: Any
-    ) -> Optional[Any]:
+    def activate_filter(self, params: dict, filter_instance: Any) -> Optional[Any]:
         """
         Activate a filter based on URL parameter.
 
@@ -38,8 +46,9 @@ class DeepFilterManager:
         param_name = filter_instance.field
         filter_value = params.get(param_name)
 
-        negate = filter_value and filter_value.startswith("-=")
-        if negate:
+        negate = False
+        if isinstance(filter_value, str) and filter_value.startswith("-="):
+            negate = True
             filter_value = filter_value[2:]
 
         if filter_value:
@@ -89,6 +98,12 @@ class DeepFilterManager:
         if active_filters:
             combined_filter = Q()
             for filter_instance in active_filters:
-                combined_filter &= filter_instance.filter()
+                combined_filter &= self._as_q(filter_instance)
             queryset = queryset.filter(combined_filter)
         return queryset
+
+    def _as_q(self, filter_instance: Any) -> Q:
+        """Return a Q object from a filter or from an already negated Q."""
+        if isinstance(filter_instance, Q):
+            return filter_instance
+        return filter_instance.filter()

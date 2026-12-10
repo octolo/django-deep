@@ -1,3 +1,4 @@
+from .age import age_expr_from_date_expr
 from .jsonextract import JsonExtract
 
-__all__ = ["JsonExtract"]
+__all__ = ["JsonExtract", "age_expr_from_date_expr"]

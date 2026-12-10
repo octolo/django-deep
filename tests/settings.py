@@ -51,7 +51,11 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": "db.sqlite3",  # Use a file for development, memory for tests
-    }
+    },
+    "other": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": "db_other.sqlite3",
+    },
 }
 
 LANGUAGE_CODE = "en-us"

@@ -1,22 +1,22 @@
 from typing import Any, ClassVar, Optional
 
 from django.conf import settings
-from django.db import connection as db_connection
 from django.db.models import CharField, Field, QuerySet, Subquery
+
+from django_deep.columns import quote_selected_column
+from django_deep.vendor import connection_vendor
 
 
 concat_symbol = getattr(settings, "CONCAT_SYMBOL", "(::)")
 
 
 class ExtractValueSubquery(Subquery):
-    """
-    A Django Subquery class to extract the value of a column
-    from the first row of a queryset.
-    
-    SECURITY NOTE: This class uses Django's parameter binding system.
-    All parameters passed via `extra` are automatically escaped by Django's ORM,
-    preventing SQL injection. The `field` parameter should be a valid
-    Django field name that is validated by the ORM.
+    """Extract one column from the first row of a queryset.
+
+    ``field`` is a selected column name or ``pk``. ``default`` is a bound
+    parameter and applies when a row exists and the column is null. An empty
+    queryset still yields SQL NULL. Order the queryset, and slice it when the
+    database would otherwise drop ``ORDER BY``, to choose the row.
     """
 
     template: ClassVar[str] = (
@@ -32,31 +32,49 @@ class ExtractValueSubquery(Subquery):
         default: Any = None,
         **extra: Any,
     ) -> None:
-        """
-        Initialize the ExtractValueSubquery.
+        """Initialize the extract.
 
-        :param queryset: The queryset to select from
-        :param output_field: The output field type
-            (e.g., IntegerField, CharField, DateField)
-        :param field: The field to extract from the first row
-        :param default: Value to return if no row exists
-        :param extra: Additional parameters
+        Args:
+            queryset: Rows to read. The queryset is not modified.
+            output_field: Result type. Required when Django cannot infer it.
+            field: Selected column name, or ``pk``.
+            default: Bound value used when the selected column is null.
+            **extra: Template values. ``name`` defaults to ``_first_value``.
         """
-        extra["field"] = field
-        extra["default"] = repr(default) if default is not None else "NULL"
+        self.column_name = field
+        self.default = default
         extra["name"] = extra.get("name", "_first_value")
         super().__init__(queryset, output_field, **extra)
 
+    def as_sql(
+        self,
+        compiler: Any,
+        connection: Any,
+        template: Optional[str] = None,
+        **extra_context: Any,
+    ) -> tuple:
+        """Compile the extraction and bind ``default`` when it is not null."""
+        extra_context["field"] = quote_selected_column(
+            connection, self.query, self.column_name
+        )
+        if self.default is None:
+            extra_context["default"] = "NULL"
+            return super().as_sql(
+                compiler, connection, template=template, **extra_context
+            )
+        extra_context["default"] = "%s"
+        sql, params = super().as_sql(
+            compiler, connection, template=template, **extra_context
+        )
+        return sql, (self.default, *params)
+
 
 class ExtractMultipleValuesSubquery(Subquery):
-    """
-    A Django Subquery class to extract multiple column values
-    from the first row of a queryset and concatenate them into a single string.
-    
-    SECURITY NOTE: This class uses Django's parameter binding system.
-    All parameters passed via `extra` are automatically escaped by Django's ORM,
-    preventing SQL injection. The `fields` parameter should contain valid
-    Django field names that are validated by the ORM.
+    """Concatenate several columns from the first row of a queryset.
+
+    Field names are selected columns. SQLite and PostgreSQL join them with
+    ``||``. Other vendors use ``CONCAT``. The default is a bound parameter and
+    applies only when a row exists and the concatenation is null.
     """
 
     template: ClassVar[str] = (
@@ -75,21 +93,44 @@ class ExtractMultipleValuesSubquery(Subquery):
         default: Any = None,
         **extra: Any,
     ) -> None:
-        """
-        Initialize ExtractMultipleValuesSubquery.
+        """Initialize the multi-column extract.
 
-        :param queryset: The queryset to select from
-        :param output_field: The output field type
-        :param fields: List of fields to concatenate from the first row
-        :param default: Value to return if no row exists
-        :param extra: Additional parameters
+        Args:
+            queryset: Rows to read. The queryset is not modified.
+            output_field: Result type. Defaults to text.
+            fields: Selected column names from the first row.
+            default: Bound value used when the joined text is null.
+            **extra: Template values. ``name`` defaults to ``_first_row_concat``.
         """
-        self.vendor = db_connection.vendor
-        if self.vendor == "postgresql":
-            string_concat = f" || {self.concat} || ".join(fields)
-        else:
-            string_concat = f"CONCAT({', '.join(fields)})"
-        extra["string_concat"] = string_concat
-        extra["default"] = repr(default) if default is not None else "NULL"
+        self.fields = list(fields)
+        self.default = default
         extra["name"] = extra.get("name", "_first_row_concat")
         super().__init__(queryset, output_field or CharField(), **extra)
+
+    def as_sql(
+        self,
+        compiler: Any,
+        connection: Any,
+        template: Optional[str] = None,
+        **extra_context: Any,
+    ) -> tuple:
+        """Compile concatenation for the connection vendor."""
+        quoted = [
+            quote_selected_column(connection, self.query, field)
+            for field in self.fields
+        ]
+        if connection_vendor(connection) in {"postgresql", "sqlite"}:
+            string_concat = f" || {self.concat} || ".join(quoted)
+        else:
+            string_concat = f"CONCAT({', '.join(quoted)})"
+        extra_context["string_concat"] = string_concat
+        if self.default is None:
+            extra_context["default"] = "NULL"
+            return super().as_sql(
+                compiler, connection, template=template, **extra_context
+            )
+        extra_context["default"] = "%s"
+        sql, params = super().as_sql(
+            compiler, connection, template=template, **extra_context
+        )
+        return sql, (self.default, *params)

@@ -1,8 +1,10 @@
-from typing import Any, ClassVar, Optional
+from typing import Any, ClassVar, NoReturn, Optional
 
 from django.conf import settings
-from django.db import connection as db_connection
 from django.db.models import CharField, QuerySet, Subquery
+
+from django_deep.columns import numeric_literal, quote_selected_column
+from django_deep.vendor import connection_vendor
 
 
 concat_separator = getattr(settings, "CONCAT_SEPARATOR", ":)(:")
@@ -10,13 +12,15 @@ concat_symbol = getattr(settings, "CONCAT_SYMBOL", "(::)")
 
 
 class ConcatValuesSubquery(Subquery):
-    """
-    A Django Subquery class to concatenate values from a queryset.
-    
-    SECURITY NOTE: This class uses Django's parameter binding system.
-    All parameters passed via `extra` are automatically escaped by Django's ORM,
-    preventing SQL injection. The `fields` parameter should contain valid
-    Django field lookups that are validated by the ORM.
+    """Concatenate field values from a queryset.
+
+    Each row joins the selected columns with ``(::)``. Rows are joined with
+    ``:)(:``. Values are not escaped: a field value that contains either
+    marker cannot be split again. A null column makes the row expression null,
+    and SQLite then skips that row. Pass ``null=["column"]`` to replace that
+    column with ``0`` before joining. An empty queryset returns ``NULL``.
+    Order follows a sliced queryset. SQLite uses ``group_concat``. Oracle has
+    no template.
     """
 
     separator: ClassVar[str] = concat_separator
@@ -26,28 +30,32 @@ class ConcatValuesSubquery(Subquery):
             "FROM (%(subquery)s) %(name)s)"
         ),
         "mysql": (
-            "(SELECT GROUP_CONCAT(%(string_contact)s) "
+            "(SELECT GROUP_CONCAT(%(string_contact)s) FROM (%(subquery)s) %(name)s)"
+        ),
+        "sqlite": (
+            "(SELECT group_concat(%(string_contact)s, '%(separator)s') "
             "FROM (%(subquery)s) %(name)s)"
         ),
     }
     template_ifnull: ClassVar[str] = "COALESCE(%s, %s)"
-    concat: ClassVar[str] = f"'{concat_symbol}'"
+    concat = f"'{concat_symbol}'"
     output_field = CharField()
 
-    def raise_not_implemented(self, conf: str) -> None:
+    def raise_not_implemented(self, conf: str) -> NoReturn:
         """Raise NotImplementedError for unsupported vendor."""
         raise NotImplementedError(
             f"ConcatValuesSubquery {conf} is not implemented for {self.vendor}"
         )
 
     def ifnull(self, field: str, **extra: Any) -> str:
-        """Apply COALESCE if field is in null list."""
-        if field in extra.get("null", []):
-            return self.template_ifnull % (
-                field,
-                extra.get(f"{field}_ifnull", "0"),
-            )
-        return field
+        """Replace a listed column with a numeric literal when it is null."""
+        bare = field.replace('"', "")
+        nulls = set(extra.get("null") or [])
+        if field not in nulls and bare not in nulls:
+            return field
+        replacement = extra.get(f"{bare}_ifnull", extra.get(f"{field}_ifnull", "0"))
+        replacement = numeric_literal(replacement, f"Null replacement for {bare!r}")
+        return self.template_ifnull % (field, replacement)
 
     def get_concat(self, fields: list, **extra: Any) -> str:
         """Generate CONCAT expression for MySQL/SQLite."""
@@ -74,7 +82,7 @@ class ConcatValuesSubquery(Subquery):
 
     def get_sqlite_concat(self, fields: list, **extra: Any) -> str:
         """Generate concatenation expression for SQLite."""
-        return self.get_concat(fields, **extra)
+        return self.get_postgresql_concat(fields, **extra)
 
     def __init__(
         self,
@@ -84,23 +92,17 @@ class ConcatValuesSubquery(Subquery):
         fields: list,
         **extra: Any,
     ) -> None:
-        """
-        Initialize the ConcatValuesSubquery with the given queryset and fields.
+        """Initialize the concatenation.
 
-        :param queryset: The queryset to concatenate values from
-        :param output_field: The output field type
-        :param fields: The fields to concatenate
-        :param extra: Additional parameters
+        Args:
+            queryset: Rows to concatenate. The queryset is not modified.
+            output_field: Result type. Defaults to text.
+            fields: Selected column names, in column order.
+            **extra: Template values. ``name`` defaults to ``_concat``.
         """
-        self.vendor = db_connection.vendor
-        getm = f"get_{self.vendor}_concat"
-        method = getattr(self, getm, None)
-        if method:
-            extra["string_contact"] = method(fields, **extra)
-        else:
-            self.raise_not_implemented(getm)
+        self.fields = list(fields)
         extra["name"] = extra.get("name", "_concat")
-        extra["separator"] = self.separator
+        extra["separator"] = self.separator.replace("'", "''").replace("%", "%%")
         self.concat = extra.get("concat", self.concat)
         super().__init__(queryset, output_field, **extra)
 
@@ -111,18 +113,41 @@ class ConcatValuesSubquery(Subquery):
         template: Optional[str] = None,
         **extra_context: Any,
     ) -> tuple[str, tuple]:
-        """Generate SQL for concatenation subquery."""
-        self.template = self.templates.get(self.vendor)
-        if not self.template:
+        """Generate SQL for the connection that compiles this subquery."""
+        self.vendor = connection_vendor(connection)
+        method_name = f"get_{self.vendor}_concat"
+        method = getattr(self, method_name, None)
+        if method is None:
+            self.raise_not_implemented(method_name)
+        context = {**self.extra, **extra_context}
+        quoted = [
+            quote_selected_column(connection, self.query, field)
+            for field in self.fields
+        ]
+        extra_context["string_contact"] = method(quoted, **context)
+        selected = template or self.templates.get(self.vendor)
+        if not selected:
             self.raise_not_implemented("template")
-        sql, params = super().as_sql(
-            compiler, connection, template=self.template, **extra_context
+        self.template = selected
+        return super().as_sql(
+            compiler,
+            connection,
+            template=selected,
+            **extra_context,
         )
-        return sql, params
 
 
 def split_concat(stats: str, fields: list, **kwargs: Any) -> Any:
-    """Split and concatenate stats with fields."""
+    """Split a ``ConcatValuesSubquery`` string back into rows.
+
+    Args:
+        stats: Packed text, or an empty value.
+        fields: Column names, in the order they were concatenated.
+        **kwargs: ``separator``, ``concat``, and ``int_fields``.
+
+    Returns:
+        A list of row dictionaries, or ``stats`` when it is empty.
+    """
     if stats:
         concat = kwargs.get("concat", concat_symbol)
         separator = kwargs.get("separator", concat_separator)

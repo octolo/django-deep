@@ -7,19 +7,19 @@
 1. **DeepManager**:
    - Subquery helpers: `get_sum_sub_query`, `get_count_sub_query`, `get_concat_values_sub_query`, `get_method_from_sub_query`, `get_json_agg_sub_query`
    - `get_json_extract` for JSONField extraction
-   - `auto_related` for select_related/prefetch_related optimization
+   - `auto_related` applies inherited `select_related` and `prefetch_related` names. See `docs/manager.md`
 
 2. **Subqueries**:
    - `SumSubquery` – SUM over a subquery
    - `CountSubquery` – COUNT over a subquery
-   - `ConcatValuesSubquery` – Concatenate values (PostgreSQL STRING_AGG, MySQL GROUP_CONCAT)
-   - `JsonAggSubquery` – Aggregate as JSON array (PostgreSQL, MySQL, SQLite, Oracle)
+   - `ConcatValuesSubquery` – Concatenate values (PostgreSQL and MySQL templates; not implemented for SQLite)
+   - `JsonAggSubquery` – Aggregate as JSON. SQLite is tested for SQL selection; other vendors are templates only
    - `MethodFromSubquery` – Custom aggregation via subquery
    - `ExtractValueSubquery`, `ExtractMultipleValuesSubquery` – Extract values from subquery
 
 3. **JsonExtract**:
    - Database-agnostic JSON path extraction
-   - Supports PostgreSQL (#>>), MySQL (JSON_EXTRACT), SQLite (json_extract), Oracle (JSON_VALUE)
+   - SQLite `json_extract` is covered by tests. PostgreSQL, MySQL, and Oracle templates are experimental
 
 4. **DeepParser**:
    - Parses dynamic filter expressions from string parameters
@@ -27,7 +27,7 @@
    - Builds Django Q objects from a custom DSL
 
 5. **MemoryQuerySet**:
-   - In-memory queryset for testing
+   - In-memory cache for tests. Exact attribute filters only. See `docs/manager.md`
 
 ### Use Cases
 
