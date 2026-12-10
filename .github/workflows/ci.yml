@@ -73,6 +73,8 @@ jobs:
           password="ci$(openssl rand -hex 16)"
           echo "::add-mask::$password"
           echo "ORACLE_PASSWORD=$password" >> "$GITHUB_ENV"
+          # GITHUB_ENV applies to later steps only. Compose interpolates this step's shell.
+          export ORACLE_PASSWORD="$password"
           docker compose -p django-deep-oracle -f docker-compose.oracle.yml up --detach --wait --wait-timeout 360
 
       - name: Oracle contract
